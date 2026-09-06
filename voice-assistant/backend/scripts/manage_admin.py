@@ -64,6 +64,37 @@ def reset_password(username: str, new_password: str) -> bool:
         db.close()
 
 
+def create_admin(username: str, email: str, password: str) -> bool:
+    """Create a new admin user account."""
+    db = SessionLocal()
+    try:
+        existing = db.query(AdminUser).filter(
+            (AdminUser.username == username) | (AdminUser.email == email)
+        ).first()
+        if existing:
+            print(f"[-] Admin already exists with username '{username}' or email '{email}'.")
+            return False
+
+        admin = AdminUser(
+            username=username,
+            email=email,
+            is_active=True
+        )
+        admin.set_password(password)
+        db.add(admin)
+        db.commit()
+        print(f"[+] Admin created successfully!")
+        print(f"    Username: {username}")
+        print(f"    Email:    {email}")
+        return True
+    except Exception as e:
+        db.rollback()
+        print(f"[-] Error creating admin: {e}")
+        return False
+    finally:
+        db.close()
+
+
 def delete_admin(username: str) -> bool:
     """Delete an admin user account."""
     db = SessionLocal()
@@ -88,13 +119,16 @@ def delete_admin(username: str) -> bool:
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage:")
+        print("  python scripts/manage_admin.py create <username> <email> <password> [role]")
         print("  python scripts/manage_admin.py list")
         print("  python scripts/manage_admin.py reset <username> <new_password>")
         print("  python scripts/manage_admin.py delete <username>")
         sys.exit(1)
         
     cmd = sys.argv[1].lower()
-    if cmd == "list":
+    if cmd == "create" and len(sys.argv) >= 5:
+        create_admin(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif cmd == "list":
         list_admins()
     elif cmd == "reset" and len(sys.argv) >= 4:
         reset_password(sys.argv[2], sys.argv[3])
@@ -102,3 +136,8 @@ if __name__ == "__main__":
         delete_admin(sys.argv[2])
     else:
         print(f"[-] Unknown command or missing arguments: {cmd}")
+        print("Usage:")
+        print("  python scripts/manage_admin.py create <username> <email> <password> [role]")
+        print("  python scripts/manage_admin.py list")
+        print("  python scripts/manage_admin.py reset <username> <new_password>")
+        print("  python scripts/manage_admin.py delete <username>")

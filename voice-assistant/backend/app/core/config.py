@@ -21,8 +21,8 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     
-    # Database settings - using PostgreSQL
-    database_url: str = "postgresql://postgres:postgres@localhost:5432/interview_assistant"
+    # Database settings - SQLite by default for zero-friction local run, PostgreSQL when configured in .env
+    database_url: str = "sqlite:///./interview_assistant.db"
     
     # PostgreSQL specific settings
     database_pool_size: int = 5
@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     allowed_origins: Union[List[str], str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+        "http://localhost:3002",
+        "http://127.0.0.1:3002",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
         "https://interview.eastus2.cloudapp.azure.com",
         "http://interview.eastus2.cloudapp.azure.com",
     ]

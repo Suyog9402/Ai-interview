@@ -18,10 +18,11 @@ app = FastAPI(
     debug=settings.debug
 )
 
-# Add CORS middleware (production origin allowed for face analysis / API)
+# Add CORS middleware (allow all localhost ports and production origins)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins_list,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
