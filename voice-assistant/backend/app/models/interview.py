@@ -19,4 +19,14 @@ class InterviewResult(Base):
     recommendations = Column(JSON)  # Store as JSON array
     transcript = Column(JSON)  # Store conversation transcript as JSON
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now()) 
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class ActiveInterviewJD(Base):
+    __tablename__ = "active_interview_jds"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, unique=True, index=True)
+    jd_filename = Column(String, nullable=False)
+    questions_json = Column(JSON, nullable=True)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

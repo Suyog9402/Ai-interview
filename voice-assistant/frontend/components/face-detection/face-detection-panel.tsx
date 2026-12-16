@@ -12,6 +12,12 @@ import { motion, AnimatePresence } from "motion/react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { getAuthToken, getFaceDetectionWsUrl } from "@/lib/api";
+import {
+  analyzeVideoFrame,
+  getFaceLandmarker,
+} from "@/lib/face-proctoring";
+import type { FaceLandmarker } from "@mediapipe/tasks-vision";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Camera, Eye, Smiley, Warning, X } from "@phosphor-icons/react";
 
@@ -93,7 +99,7 @@ export const FaceDetectionPanel = forwardRef<
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null); // visible preview
-  const canvasRef = useRef<HTMLCanvasElement | null>(null); // offscreen for encoding
+  const landmarkerRef = useRef<FaceLandmarker | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const pingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const lastSentRef = useRef<number>(0);
@@ -102,7 +108,7 @@ export const FaceDetectionPanel = forwardRef<
   );
   const retryCountRef = useRef(0);
   const MAX_RETRIES = 3;
-  const TARGET_FPS = 10; // ~10fps upstream
+  const TARGET_FPS = 4; // Client-side WASM landmarking + lightweight JSON telemetry
 
   // Expose a hard disconnect to parent
   const forceDisconnect = useCallback(() => {
@@ -172,54 +178,52 @@ export const FaceDetectionPanel = forwardRef<
     }
 
     const video = videoRef.current;
-    let canvas = canvasRef.current;
-    if (!video || video.readyState < 2) {
+    const landmarker = landmarkerRef.current;
+    if (!video || video.readyState < 2 || !landmarker) {
       rafIdRef.current = requestAnimationFrame(frameLoop);
       return;
     }
-    if (!canvas) {
-      canvas = document.createElement("canvas");
-      canvasRef.current = canvas;
-    }
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 480;
-    if (canvas.width !== w) canvas.width = w;
-    if (canvas.height !== h) canvas.height = h;
 
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (ctx) {
-      ctx.drawImage(video, 0, 0, w, h);
-      try {
-        const frameData = canvas.toDataURL("image/jpeg", 0.7);
-        wsRef.current.send(
-          JSON.stringify({
-            type: "video_frame",
-            data: {
-              image: frameData,
-              timestamp: Date.now(),
-              client_id: clientId.current,
-            },
-          }),
-        );
-        lastSentRef.current = now;
-      } catch { }
+    try {
+      const analysis = analyzeVideoFrame(landmarker, video, now);
+      setAnalysisData(analysis);
+      onAnalysisDataChange?.(analysis);
+
+      wsRef.current.send(
+        JSON.stringify({
+          type: "telemetry",
+          data: {
+            analysis,
+            timestamp: Date.now(),
+            client_id: clientId.current,
+          },
+        }),
+      );
+      lastSentRef.current = now;
+    } catch {
+      // Skip frame if video dimensions are not ready yet
     }
     rafIdRef.current = requestAnimationFrame(frameLoop);
-  }, []);
+  }, [onAnalysisDataChange]);
 
   const startCamera = useCallback(async () => {
     if (cameraStarted) return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          facingMode: "user",
-        },
-        audio: false,
-      });
+      const [stream, landmarker] = await Promise.all([
+        navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            facingMode: "user",
+          },
+          audio: false,
+        }),
+        getFaceLandmarker(),
+      ]);
+
+      landmarkerRef.current = landmarker;
 
       if (!videoRef.current) {
         setError("Video element not ready.");
@@ -235,9 +239,9 @@ export const FaceDetectionPanel = forwardRef<
       setCameraStarted(true);
       rafIdRef.current = requestAnimationFrame(frameLoop);
     } catch (err) {
-      console.error("Camera error:", err);
+      console.error("Camera/MediaPipe error:", err);
       setError(
-        "Failed to access camera. Please allow permissions and try again.",
+        "Failed to initialize camera or browser face tracking. Please allow permissions and try again.",
       );
       stopCamera();
     }
@@ -250,9 +254,15 @@ export const FaceDetectionPanel = forwardRef<
     setIsLoading(true);
     setError(null);
 
-    const baseUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8002/api/v1";
-    const wsProtocol = baseUrl.startsWith("https") ? "wss" : "ws";
-    const wsUrl = baseUrl.replace(/^https?:\/\//, `${wsProtocol}://`) + `/face-detection/ws/${clientId.current}`;
+    const token = getAuthToken();
+    if (!token) {
+      setIsConnecting(false);
+      setIsLoading(false);
+      setError("Authentication required for face detection.");
+      return;
+    }
+
+    const wsUrl = getFaceDetectionWsUrl(clientId.current);
     const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
@@ -293,10 +303,11 @@ export const FaceDetectionPanel = forwardRef<
       setCameraStarted(false);
 
       if (isActive && retryCountRef.current < MAX_RETRIES) {
+        const delayMs = 1500 * Math.pow(2, retryCountRef.current);
         retryCountRef.current += 1;
         setTimeout(() => {
           connectWebSocket();
-        }, 1500);
+        }, delayMs);
       } else if (isActive && retryCountRef.current >= MAX_RETRIES) {
         setError("Unable to connect after multiple attempts.");
       }

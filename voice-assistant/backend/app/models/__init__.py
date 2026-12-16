@@ -1,6 +1,6 @@
 from app.models.user import User
 from app.models.qa import QAPair
-from app.models.interview import InterviewResult
+from app.models.interview import InterviewResult, ActiveInterviewJD
 from app.models.candidate import Candidate, Resume
 from app.models.recording import Recording, Transcript
 from app.models.jd import JobDescription, JDVersion
@@ -12,6 +12,7 @@ __all__ = [
     "User",
     "QAPair",
     "InterviewResult",
+    "ActiveInterviewJD",
     "Candidate",
     "Resume",
     "Recording",

@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File
+from fastapi.responses import FileResponse, RedirectResponse
+import json
 from sqlalchemy.orm import Session
 from typing import List
 from pathlib import Path
@@ -7,7 +8,7 @@ from app.db.database import get_db
 from app.schemas.recording import RecordingResponse, TranscriptResponse, ProcessingRequest, ProcessingResponse
 from app.models.recording import Recording, Transcript
 from app.models.candidate import Candidate
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, get_current_user_or_admin
 from app.services.storage import get_storage
 from app.workflows.interview_pipeline import build_interview_pipeline
 from app.workflows.state import InterviewPipelineState
@@ -58,16 +59,41 @@ async def upload_recording(
     if not session_id:
         session_id = str(uuid.uuid4())
     
+    # Validate file type and size
+    from app.core.config import settings
+    allowed_exts = {".mp4", ".webm", ".mp3", ".wav", ".m4a", ".ogg"}
+    orig_name = os.path.basename(file.filename or "recording.webm")
+    ext = os.path.splitext(orig_name)[1].lower()
+    if ext not in allowed_exts:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported recording format '{ext}'. Allowed: {sorted(allowed_exts)}"
+        )
+    if file.content_type and not (file.content_type.startswith("video/") or file.content_type.startswith("audio/") or file.content_type == "application/octet-stream"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid content type; expected audio or video"
+        )
+
+    # Read file content and enforce max size
+    file_content = await file.read()
+    max_bytes = settings.max_recording_upload_mb * 1024 * 1024
+    if len(file_content) == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded recording is empty")
+    if len(file_content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Recording exceeds maximum size of {settings.max_recording_upload_mb} MB"
+        )
+
     # Get candidate name for folder structure (fallback to email if name not available)
     candidate_name = candidate.full_name if candidate.full_name else candidate.email.split('@')[0]
     sanitized_name = sanitize_filename(candidate_name)
+    safe_filename = f"{sanitize_filename(os.path.splitext(orig_name)[0])}{ext}"
     
     # Store file with candidate name in path
     storage = get_storage()
-    file_path = f"recordings/{candidate_id}_{sanitized_name}/{session_id}/{file.filename}"
-    
-    # Read file content
-    file_content = await file.read()
+    file_path = f"recordings/{candidate_id}_{sanitized_name}/{session_id}/{safe_filename}"
     
     # Upload to storage
     import io
@@ -90,7 +116,7 @@ async def upload_recording(
         video_url=video_url,  # HTTP URL
         format="audio" if file.content_type and "audio" in file.content_type else "video",
         file_size_bytes=len(file_content),
-        storage_provider="local"
+        storage_provider=settings.storage_provider.lower()
     )
     db.add(db_recording)
     db.commit()
@@ -186,34 +212,65 @@ async def process_recording(
 @router.get("/files/{file_path:path}")
 async def serve_recording_file(
     file_path: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor_and_role = Depends(get_current_user_or_admin)
 ):
     """
-    Serve video/audio files from local storage.
-    Works globally if your server is accessible.
+    Serve video/audio files from configured storage (authenticated & owner/admin-checked).
+    Redirects to presigned URL when using S3/R2 storage.
     """
     from app.core.config import settings
-    
-    storage = get_storage()
-    
-    # Security: Only serve files from storage directory
-    storage_path = Path(settings.storage_local_path) / file_path
-    storage_base = Path(settings.storage_local_path).resolve()
-    
-    # Prevent directory traversal attacks
-    try:
-        storage_path = storage_path.resolve()
-        if not str(storage_path).startswith(str(storage_base)):
+
+    actor, is_admin = actor_and_role
+    normalized_path = file_path.lstrip("/").replace("\\", "/")
+
+    # Path traversal check before DB/storage access
+    if settings.storage_provider.strip().lower() == "local":
+        storage_base = Path(settings.storage_local_path).resolve()
+        storage_path = (storage_base / normalized_path).resolve()
+        if not storage_path.is_relative_to(storage_base):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied"
             )
-    except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid path"
-        )
-    
+
+    # Ownership check: recording owner or admin
+    recording = db.query(Recording).filter(Recording.file_path == normalized_path).first()
+    if not is_admin:
+        if recording is not None:
+            owner_user_id = recording.candidate.user_id if recording.candidate else None
+            if owner_user_id != actor.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized to access this recording"
+                )
+        else:
+            allowed_prefixes = (
+                f"resumes/{actor.id}/",
+                f"recordings/{actor.id}/",
+                f"recordings/{actor.id}_",
+            )
+            if not normalized_path.startswith(allowed_prefixes):
+                if normalized_path.startswith(("recordings/", "resumes/")):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Not authorized to access this file"
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="File not found"
+                )
+
+    if settings.storage_provider.strip().lower() != "local":
+        storage = get_storage()
+        if not await storage.file_exists(normalized_path):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="File not found"
+            )
+        presigned_url = await storage.get_file_url(normalized_path)
+        return RedirectResponse(url=presigned_url)
+
     if not storage_path.exists():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -258,7 +315,7 @@ async def get_transcript(
 
 @router.post("/webhook/egress")
 async def egress_webhook(
-    event: dict,
+    request: Request,
     db: Session = Depends(get_db)
 ):
     """
@@ -267,9 +324,37 @@ async def egress_webhook(
     """
     import httpx
     import io
+    from livekit.api import TokenVerifier, WebhookReceiver
+    from app.core.config import settings
     from app.services.storage import get_storage
     from app.models.recording import Recording
-    from datetime import datetime
+
+    raw_body = await request.body()
+    auth_header = request.headers.get("Authorization")
+    if not auth_header:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Authorization header"
+        )
+
+    api_key = settings.livekit_api_key or os.getenv("LIVEKIT_API_KEY")
+    api_secret = settings.livekit_api_secret or os.getenv("LIVEKIT_API_SECRET")
+    if not api_key or not api_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LiveKit webhook credentials are not configured"
+        )
+
+    try:
+        receiver = WebhookReceiver(TokenVerifier(api_key, api_secret))
+        receiver.receive(raw_body.decode("utf-8"), auth_header)
+        event = json.loads(raw_body)
+    except Exception as e:
+        logger.warning(f"Invalid LiveKit webhook signature: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid LiveKit webhook signature"
+        )
     
     # LiveKit sends this event when recording completes
     if event.get("event") == "egress_ended":
@@ -387,7 +472,7 @@ async def egress_webhook(
                 format="video",
                 duration_seconds=egress_info.get("duration", 0),
                 file_size_bytes=len(video_data),
-                storage_provider="local"
+                storage_provider=settings.storage_provider.lower()
             )
             
             db.add(recording)

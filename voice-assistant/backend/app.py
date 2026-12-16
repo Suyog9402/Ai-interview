@@ -1,7 +1,11 @@
+import asyncio
+import json
 import logging
 import os
-import random
-from typing import List, Dict, Any, Optional
+import signal
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import List, Dict, Any, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -33,66 +37,94 @@ logger = logging.getLogger("agent")
 
 load_dotenv()
 
-def _read_selected_jd_filename() -> str:
-    backend_dir = os.path.dirname(os.path.abspath(__file__))
-    logger.info(f"[Interview] backend_dir resolved to: {backend_dir}")
-    selected_path = os.path.join(backend_dir, "selected_jd.txt")
-    logger.info(f"[Interview] checking selected file at: {selected_path}")
-    if os.path.exists(selected_path):
-        try:
-            with open(selected_path, "r", encoding="utf-8") as f:
-                jd = f.read().strip()
-                logger.info(f"[Interview] Selected JD from file: {jd}")
-                return jd
-        except Exception:
-            return ""
-    else:
-        logger.info(f"[Interview] selected_jd.txt not found at: {selected_path}")
-    # fallback to env var
-    jd_env = os.getenv("INTERVIEW_JD_SOURCE", "").strip()
-    if jd_env:
-        logger.info(f"[Interview] Selected JD from env INTERVIEW_JD_SOURCE: {jd_env}")
-    return jd_env
+_active_rooms: Set[str] = set()
+_active_rooms_lock = threading.Lock()
+_shutdown_event = threading.Event()
 
-def _load_questions_from_file(jd_filename: str) -> List[str]:
-    if not jd_filename:
-        logger.info("[Interview] No JD filename provided to _load_questions_from_file")
-        return []
-    backend_dir = os.path.dirname(os.path.abspath(__file__))
-    questions_dir = os.path.join(backend_dir, "interview_questions")
-    questions_path = os.path.join(questions_dir, jd_filename)
-    logger.info(f"[Interview] attempting to load questions from: {questions_path}")
-    if not os.path.exists(questions_path):
-        logger.warning(f"[Interview] Questions file not found: {questions_path}")
-        return []
+
+def _is_valid_secret(val: Optional[str]) -> bool:
+    if not val:
+        return False
+    v = val.strip()
+    return bool(v) and not v.startswith("your_") and not v.startswith("your-") and "placeholder" not in v.lower()
+
+
+def validate_worker_credentials() -> None:
+    """Validate required worker credentials at startup without logging secret values."""
+    required = [
+        "LIVEKIT_URL",
+        "LIVEKIT_API_KEY",
+        "LIVEKIT_API_SECRET",
+        "GROQ_API_KEY",
+        "DEEPGRAM_API_KEY",
+        "DATABASE_URL",
+    ]
+    missing = [k for k in required if not _is_valid_secret(os.getenv(k))]
+    if missing:
+        msg = f"Missing or placeholder worker credentials: {', '.join(missing)}"
+        if os.getenv("ENVIRONMENT", "development").strip().lower() == "production":
+            raise RuntimeError(f"FATAL: {msg}")
+        logger.warning(json.dumps({"event": "worker_config_warning", "missing_keys": missing}))
+    else:
+        logger.info(json.dumps({"event": "worker_config_validated", "status": "ok"}))
+
+
+def _load_active_jd_from_db(user_id: Optional[int] = None) -> Tuple[str, List[str]]:
+    """Query PostgreSQL ActiveInterviewJD table for active JD filename and questions."""
     try:
-        with open(questions_path, "r", encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f.readlines()]
-        # extract numbered question lines like "1) ..."
-        questions: List[str] = []
-        for ln in lines:
-            if ") " in ln and ln.split(") ", 1)[0].strip().rstrip("0123456789")=="":
-                # simple heuristic; otherwise accept any non-empty line without headers
-                pass
-        # fallback: accept lines that look like numbered questions or start with a dash
-        for ln in lines:
-            if not ln:
-                continue
-            if ln[0].isdigit() and ") " in ln:
-                q = ln.split(") ", 1)[1].strip()
-                if q:
-                    questions.append(q)
-            elif ln.lower().startswith(("easy", "medium", "hard")):
-                continue
-            elif ln.startswith("- "):
-                q = ln[2:].strip()
-                if q:
-                    questions.append(q)
-        logger.info(f"[Interview] Loaded {len(questions)} questions from {jd_filename}")
-        return questions
-    except Exception:
-        logger.exception(f"[Interview] Exception while loading questions from: {questions_path}")
-        return []
+        from app.db.database import SessionLocal
+        from app.models.interview import ActiveInterviewJD
+
+        db = SessionLocal()
+        try:
+            record = None
+            if user_id is not None:
+                record = (
+                    db.query(ActiveInterviewJD)
+                    .filter(ActiveInterviewJD.user_id == user_id)
+                    .order_by(ActiveInterviewJD.updated_at.desc())
+                    .first()
+                )
+            if not record:
+                record = (
+                    db.query(ActiveInterviewJD)
+                    .filter(ActiveInterviewJD.user_id.is_(None))
+                    .order_by(ActiveInterviewJD.updated_at.desc())
+                    .first()
+                )
+            if record:
+                raw_questions = record.questions_json if isinstance(record.questions_json, list) else []
+                questions = _parse_question_lines([str(q) for q in raw_questions])
+                return (record.jd_filename or "").strip(), questions
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning(json.dumps({"event": "active_jd_db_error", "error": str(e)}))
+
+    jd_env = os.getenv("INTERVIEW_JD_SOURCE", "").strip()
+    return jd_env, []
+
+
+def _parse_question_lines(lines: List[str]) -> List[str]:
+    """Normalize raw question lines from DB into clean question strings."""
+    questions: List[str] = []
+    for raw in lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln[0].isdigit() and ") " in ln:
+            q = ln.split(") ", 1)[1].strip()
+            if q:
+                questions.append(q)
+        elif ln.lower().startswith(("easy", "medium", "hard")):
+            continue
+        elif ln.startswith("- "):
+            q = ln[2:].strip()
+            if q:
+                questions.append(q)
+        else:
+            questions.append(ln)
+    return questions
 
 def calculate_experience_years(resume_data: Optional[Dict[str, Any]]) -> float:
     """Calculate total years of experience from resume data"""
@@ -178,49 +210,43 @@ def adjust_jd_filename_for_experience(jd_filename: str, experience_years: float)
     return jd_filename
 
 
-def get_random_interview_questions(resume_data: Optional[Dict[str, Any]] = None) -> List[str]:
-    # Try dynamic source first
-    logger.info("[Interview] ===== LOADING INTERVIEW QUESTIONS =====")
-    jd_filename = _read_selected_jd_filename()
-    
-    # Calculate experience and adjust filename if needed
+def get_random_interview_questions(
+    resume_data: Optional[Dict[str, Any]] = None,
+    user_id: Optional[int] = None,
+) -> Tuple[str, List[str]]:
+    """Load active JD filename and questions from PostgreSQL, with static fallback."""
+    jd_filename, dynamic_questions = _load_active_jd_from_db(user_id=user_id)
+
     if resume_data:
         experience_years = calculate_experience_years(resume_data)
-        logger.info(f"[Interview] Candidate experience: {experience_years} years")
-        
-        # Adjust JD filename for fresher (0-2 years experience)
         jd_filename = adjust_jd_filename_for_experience(jd_filename, experience_years)
-    else:
-        logger.info("[Interview] No resume data available, using default JD filename")
-    
-    logger.info(f"[Interview] Selected JD filename: {jd_filename}")
-    
-    dynamic_questions = _load_questions_from_file(jd_filename)
-    questions_pool: List[str]
-    
+
     if dynamic_questions:
-        logger.info(f"[Interview] ✅ Successfully loaded {len(dynamic_questions)} questions from {jd_filename}")
-        questions_pool = dynamic_questions
-    else:
-        # fallback static pool
-        logger.warning(f"[Interview] ⚠️ FALLING BACK TO STATIC GENAI QUESTIONS - Could not load from {jd_filename}")
-        questions_pool = [
-            "What is a prompt?",
-            "How would you implement governance and approvals for prompts?",
-            "What is a knowledge cutoff?",
-            "What is a context window?",
-            "Design evals for grounding and factuality.",
-            "What does tokenization entail, and why is it critical for LLMs?",
-            "Why is cross-entropy loss used in language modeling?",
-            "How are gradients computed for embeddings in LLMs?",
-            "How do LLMs differ from traditional statistical language models?",
-            "What are sequence-to-sequence models, and where are they applied?",
-        ]
-        logger.info("[Interview] Using fallback static questions pool")
-    
-    # Return all questions for adaptive selection (not just 5)
-    logger.info(f"[Interview] Loaded {len(questions_pool)} questions for adaptive selection")
-    return questions_pool
+        logger.info(json.dumps({
+            "event": "questions_loaded",
+            "source": "database",
+            "jd_filename": jd_filename,
+            "count": len(dynamic_questions),
+        }))
+        return jd_filename, dynamic_questions
+
+    logger.warning(json.dumps({
+        "event": "questions_fallback",
+        "jd_filename": jd_filename or "none",
+    }))
+    questions_pool = [
+        "What is a prompt?",
+        "How would you implement governance and approvals for prompts?",
+        "What is a knowledge cutoff?",
+        "What is a context window?",
+        "Design evals for grounding and factuality.",
+        "What does tokenization entail, and why is it critical for LLMs?",
+        "Why is cross-entropy loss used in language modeling?",
+        "How are gradients computed for embeddings in LLMs?",
+        "How do LLMs differ from traditional statistical language models?",
+        "What are sequence-to-sequence models, and where are they applied?",
+    ]
+    return jd_filename, questions_pool
 
 
 def load_resume_data_for_session(session_id: str) -> Optional[Dict[str, Any]]:
@@ -518,161 +544,331 @@ def prewarm(proc: JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
 
 
-async def entrypoint(ctx: JobContext):
-    # each log entry will include these fields
-    ctx.log_context_fields = {
-        "room": ctx.room.name,
-    }
+def _resolve_user_id(ctx: JobContext) -> Optional[int]:
+    """Resolve authenticated user_id from LiveKit participant identity/metadata or room name."""
+    try:
+        for participant in ctx.room.remote_participants.values():
+            raw_meta = getattr(participant, "metadata", None)
+            if raw_meta:
+                try:
+                    meta = json.loads(raw_meta)
+                    if isinstance(meta, dict) and meta.get("user_id") is not None:
+                        return int(meta["user_id"])
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
+            identity = getattr(participant, "identity", "") or ""
+            if identity.startswith("user_"):
+                try:
+                    return int(identity.split("user_", 1)[1])
+                except (ValueError, TypeError):
+                    pass
+    except Exception:
+        pass
 
-    session_id = ctx.room.name
-    logger.info(f"[Interview] Starting session: {session_id}")
+    room_name = getattr(ctx.room, "name", "") or ""
+    if room_name.startswith("interview_"):
+        parts = room_name.split("_")
+        if len(parts) >= 2 and parts[1].isdigit():
+            return int(parts[1])
+    return None
 
-    # Load resume data first (needed for experience-based question selection)
-    resume_data = load_resume_data_for_session(session_id)
-    if resume_data:
-        logger.info(f"[Interview] ✅ Loaded resume data for adaptive questioning")
-        logger.info(f"[Interview] Resume data keys: {list(resume_data.keys()) if isinstance(resume_data, dict) else 'N/A'}")
-    else:
-        logger.info(f"[Interview] ⚠️ No resume data found, will skip resume questions")
 
-    # Read JD file dynamically for each session (pass resume_data to adjust for experience)
-    session_questions = get_random_interview_questions(resume_data=resume_data)
-    logger.info(f"[Interview] Session {session_id}: Loaded {len(session_questions)} questions")
+def _serialize_session_history(
+    session: AgentSession,
+    captured_turns: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Extract normalized {role, content} turns from AgentSession history or event buffer."""
+    turns: List[Dict[str, Any]] = []
+    history = getattr(session, "history", None)
+    items = getattr(history, "items", None) if history is not None else None
+    if items is None and history is not None:
+        items = getattr(history, "messages", None)
 
-    # Get previous interview topics to avoid repetition
-    previous_topics = []
+    if items:
+        for item in items:
+            role = getattr(item, "role", None)
+            if role not in ("user", "assistant"):
+                continue
+            text = getattr(item, "text_content", None)
+            if callable(text):
+                text = text()
+            if not text:
+                raw_content = getattr(item, "content", None)
+                if isinstance(raw_content, str):
+                    text = raw_content
+                elif isinstance(raw_content, list):
+                    parts = [
+                        c if isinstance(c, str) else getattr(c, "text", "")
+                        for c in raw_content
+                    ]
+                    text = " ".join(p for p in parts if p).strip()
+            if text and str(text).strip():
+                turns.append({"role": role, "content": str(text).strip()})
+
+    return turns if turns else list(captured_turns)
+
+
+def _persist_authoritative_transcript(
+    session_id: str,
+    user_id: Optional[int],
+    turns: List[Dict[str, Any]],
+) -> None:
+    """Persist authoritative interview transcript to PostgreSQL without logging PII."""
     try:
         from app.db.database import SessionLocal
-        from app.models.recording import Recording
-        
+        from app.models.interview import InterviewResult
+
         db = SessionLocal()
         try:
-            recording = db.query(Recording).filter(
-                Recording.session_id == session_id
+            existing = db.query(InterviewResult).filter(
+                InterviewResult.session_id == session_id
             ).first()
-            if recording:
-                # Try to get user_id from candidate
-                if hasattr(recording, 'candidate') and recording.candidate:
-                    user_id = recording.candidate.user_id
-                    previous_topics = get_previous_interview_topics(user_id)
-                    if previous_topics:
-                        logger.info(f"[Interview] ✅ Loaded {len(previous_topics)} previous topics to avoid")
-                    else:
-                        logger.info(f"[Interview] No previous interview topics found")
-                else:
-                    logger.info(f"[Interview] No candidate found for recording")
+            if existing:
+                existing.transcript = turns
+                if existing.user_id is None and user_id is not None:
+                    existing.user_id = user_id
             else:
-                logger.info(f"[Interview] No recording found for session {session_id}, will start fresh")
+                db.add(
+                    InterviewResult(
+                        session_id=session_id,
+                        user_id=user_id,
+                        total_score=0,
+                        max_score=0,
+                        percentage=0.0,
+                        questions_evaluated=0,
+                        overall_analysis="Pending evaluation",
+                        detailed_feedback=[],
+                        strengths=[],
+                        areas_for_improvement=[],
+                        recommendations=[],
+                        transcript=turns,
+                    )
+                )
+            db.commit()
+            logger.info(json.dumps({
+                "event": "transcript_persisted",
+                "room": session_id,
+                "turn_count": len(turns),
+            }))
+        except Exception as e:
+            db.rollback()
+            logger.error(json.dumps({
+                "event": "transcript_persist_failed",
+                "room": session_id,
+                "error": str(e),
+            }))
         finally:
             db.close()
-    except (ProgrammingError, OperationalError) as e:
-        if "video_url" in str(e) or "does not exist" in str(e).lower():
-            logger.debug("[Interview] Recording table missing video_url column, skipping previous topics from recording")
-        else:
-            logger.warning(f"[Interview] DB error loading previous topics: {e}")
     except Exception as e:
-        logger.warning(f"[Interview] Could not load previous topics: {e}", exc_info=True)
+        logger.error(json.dumps({
+            "event": "transcript_db_init_failed",
+            "room": session_id,
+            "error": str(e),
+        }))
 
-    # Determine role description from JD filename
-    jd_filename = _read_selected_jd_filename()
-    role_description = "technical role"  # default
-    if jd_filename:
-        # Extract role from filename (e.g., "backend_developer.txt" -> "Backend Developer")
-        role_name = jd_filename.replace('.txt', '').replace('_', ' ').title()
-        role_description = role_name
-        logger.info(f"[Interview] Role description: {role_description}")
 
-    # Set up a high-speed Voice AI pipeline using Deepgram STT, Groq LLM, and Deepgram TTS
-    stt_provider = deepgram.STT(
-        model="nova-2", 
-        api_key=os.getenv("DEEPGRAM_API_KEY")
-    )
-    vad_provider = silero.VAD.load()
-    llm_provider = openai.LLM(
-        base_url="https://api.groq.com/openai/v1",
-        api_key=os.getenv("GROQ_API_KEY"),
-        model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
-        temperature=0.7,
-    )
-    tts_provider = deepgram.TTS(
-        model="aura-asteria-en", 
-        api_key=os.getenv("DEEPGRAM_API_KEY")
-    )
+async def entrypoint(ctx: JobContext):
+    ctx.log_context_fields = {"room": ctx.room.name}
+    session_id = ctx.room.name
 
-    session = AgentSession(
-        stt=stt_provider,
-        vad=vad_provider,
-        llm=llm_provider,
-        tts=tts_provider,
-    )
+    # Prevent duplicate interview sessions in the same room
+    with _active_rooms_lock:
+        if session_id in _active_rooms:
+            logger.warning(json.dumps({"event": "duplicate_room_rejected", "room": session_id}))
+            return
+        _active_rooms.add(session_id)
 
-    # log metrics as they are emitted, and total usage after session is over
-    usage_collector = metrics.UsageCollector()
-
-    @session.on("metrics_collected")
-    def _on_metrics_collected(ev: MetricsCollectedEvent):
-        metrics.log_metrics(ev.metrics)
-        usage_collector.collect(ev.metrics)
-
-    # Capture user transcriptions for logging and debugging
-    # Note: LiveKit agents framework handles transcriptions automatically
-    # The transcriptions are sent to the frontend via LiveKit's transcription events
-    # We just log for debugging purposes
     try:
-        # Try to set up transcription event handlers if available
-        # The exact event names may vary based on LiveKit agents version
-        @session.on("user_speech_committed")
-        def _on_user_speech(ev):
-            """Log user speech transcriptions"""
-            if hasattr(ev, 'text') and ev.text:
-                logger.info(f"[Interview] User said: {ev.text}")
-            elif hasattr(ev, 'transcript') and ev.transcript:
-                logger.info(f"[Interview] User transcript: {ev.transcript}")
-            else:
-                logger.info(f"[Interview] User speech event received: {type(ev)}")
+        # Connect promptly to prevent preconnect-buffer-timeout / session-view-timeout
+        await ctx.connect()
+        logger.info(json.dumps({"event": "session_started", "room": session_id}))
+
+        resume_data = load_resume_data_for_session(session_id)
+
+        user_id: Optional[int] = _resolve_user_id(ctx)
+        previous_topics: List[str] = []
+        if user_id is not None:
+            previous_topics = get_previous_interview_topics(user_id)
+        else:
+            try:
+                from app.db.database import SessionLocal
+                from app.models.recording import Recording
+
+                db = SessionLocal()
+                try:
+                    recording = db.query(Recording).filter(
+                        Recording.session_id == session_id
+                    ).first()
+                    if recording and getattr(recording, "candidate", None):
+                        user_id = recording.candidate.user_id
+                        previous_topics = get_previous_interview_topics(user_id)
+                finally:
+                    db.close()
+            except (ProgrammingError, OperationalError) as e:
+                if "video_url" not in str(e) and "does not exist" not in str(e).lower():
+                    logger.warning(json.dumps({"event": "db_previous_topics_error", "room": session_id, "error": str(e)}))
+            except Exception as e:
+                logger.warning(json.dumps({"event": "previous_topics_error", "room": session_id, "error": str(e)}))
+
+        jd_filename, session_questions = get_random_interview_questions(
+            resume_data=resume_data,
+            user_id=user_id,
+        )
+        role_description = "technical role"
+        if jd_filename:
+            role_description = jd_filename.replace(".txt", "").replace("_", " ").title()
+
+        # Use prewarmed Silero VAD if available to avoid blocking job startup
+        vad_provider = ctx.proc.userdata.get("vad") or silero.VAD.load()
+
+        stt_provider = deepgram.STT(
+            model=os.getenv("DEEPGRAM_MODEL", "nova-2"),
+            api_key=os.getenv("DEEPGRAM_API_KEY"),
+        )
+        llm_provider = openai.LLM(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=os.getenv("GROQ_API_KEY"),
+            model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
+            temperature=0.7,
+        )
+        tts_provider = deepgram.TTS(
+            model="aura-asteria-en",
+            api_key=os.getenv("DEEPGRAM_API_KEY"),
+        )
+
+        session = AgentSession(
+            stt=stt_provider,
+            vad=vad_provider,
+            llm=llm_provider,
+            tts=tts_provider,
+        )
+
+        usage_collector = metrics.UsageCollector()
+        captured_turns: List[Dict[str, Any]] = []
+
+        @session.on("metrics_collected")
+        def _on_metrics_collected(ev: MetricsCollectedEvent):
+            metrics.log_metrics(ev.metrics)
+            usage_collector.collect(ev.metrics)
+
+        try:
+            @session.on("conversation_item_added")
+            def _on_conversation_item(ev):
+                item = getattr(ev, "item", None)
+                role = getattr(item, "role", None) if item else None
+                if role not in ("user", "assistant"):
+                    return
+                text = getattr(item, "text_content", None)
+                if callable(text):
+                    text = text()
+                if text and str(text).strip():
+                    captured_turns.append({"role": role, "content": str(text).strip()})
+        except Exception:
+            pass
+
+        @session.on("error")
+        def _on_session_error(ev):
+            # Isolate transient STT/LLM/TTS errors so the worker process stays alive
+            source = getattr(ev, "source", None)
+            err = getattr(ev, "error", ev)
+            logger.error(json.dumps({
+                "event": "session_provider_error",
+                "room": session_id,
+                "source": type(source).__name__ if source else "unknown",
+                "error": str(err),
+            }))
+
+        async def persist_and_log_usage():
+            resolved_uid = user_id or _resolve_user_id(ctx)
+            turns = _serialize_session_history(session, captured_turns)
+            _persist_authoritative_transcript(session_id, resolved_uid, turns)
+            summary = usage_collector.get_summary()
+            logger.info(json.dumps({"event": "session_usage_summary", "room": session_id, "summary": str(summary)}))
+
+        ctx.add_shutdown_callback(persist_and_log_usage)
+
+        assistant = Assistant(
+            session_questions,
+            role_description,
+            resume_data=resume_data,
+            previous_topics=previous_topics,
+            session_id=session_id,
+        )
+
+        # Graceful fallback if LiveKit Cloud BVC noise cancellation is unavailable
+        try:
+            bvc = noise_cancellation.BVC()
+            room_input_opts = RoomInputOptions(noise_cancellation=bvc)
+        except Exception as e:
+            logger.warning(json.dumps({"event": "bvc_fallback", "room": session_id, "error": str(e)}))
+            room_input_opts = RoomInputOptions()
+
+        await session.start(
+            agent=assistant,
+            room=ctx.room,
+            room_input_options=room_input_opts,
+            room_output_options=RoomOutputOptions(transcription_enabled=True),
+        )
+    except asyncio.CancelledError:
+        logger.info(json.dumps({"event": "session_cancelled", "room": session_id}))
+        raise
     except Exception as e:
-        # Event might not exist in this version, that's okay
-        logger.debug(f"[Interview] Could not set up user_speech_committed handler: {e}")
+        logger.exception(json.dumps({"event": "session_unhandled_error", "room": session_id, "error": str(e)}))
+    finally:
+        with _active_rooms_lock:
+            _active_rooms.discard(session_id)
+        logger.info(json.dumps({"event": "session_cleaned_up", "room": session_id}))
 
-    # Log that transcription is enabled
-    logger.info("[Interview] Transcription enabled - user speech will be transcribed and sent to frontend via LiveKit")
 
-    async def log_usage():
-        summary = usage_collector.get_summary()
-        logger.info(f"Usage: {summary}")
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/health", "/ready", "/"):
+            body = json.dumps({"status": "healthy", "service": "livekit-worker"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
 
-    # shutdown callbacks are triggered when the session is over
-    ctx.add_shutdown_callback(log_usage)
+    def log_message(self, format, *args):
+        return
 
-    # Create Assistant with adaptive question manager
-    assistant = Assistant(
-        session_questions, 
-        role_description,
-        resume_data=resume_data,
-        previous_topics=previous_topics,
-        session_id=session_id
-    )
-    
-    logger.info(f"[Interview] [+] Assistant initialized with adaptive question manager")
-    logger.info(f"[Interview] Interview state: {assistant.question_manager.get_interview_state()}")
 
-    await session.start(
-        agent=assistant,
-        room=ctx.room,
-        room_input_options=RoomInputOptions(
-            # LiveKit Cloud enhanced noise cancellation
-            # - If self-hosting, omit this parameter
-            # - For telephony applications, use `BVCTelephony` for best results
-            noise_cancellation=noise_cancellation.BVC(),
-        ),
-        room_output_options=RoomOutputOptions(transcription_enabled=True),
-    )
+def _start_health_server() -> ThreadingHTTPServer:
+    port = int(os.getenv("PORT", "8080"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True, name="worker-health-http")
+    thread.start()
+    logger.info(json.dumps({"event": "health_server_started", "port": port}))
+    return server
 
-    # join the room when agent is ready
-    await ctx.connect()
+
+def _register_signal_handlers(health_server: Optional[ThreadingHTTPServer]) -> None:
+    def _handle_signal(signum, _frame):
+        logger.info(json.dumps({"event": "worker_shutdown_signal", "signal": signum}))
+        _shutdown_event.set()
+        if health_server is not None:
+            threading.Thread(target=health_server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_signal)
+        except (ValueError, OSError):
+            pass
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(
-        entrypoint_fnc=entrypoint,
-    ))
+    validate_worker_credentials()
+    health_srv = _start_health_server()
+    _register_signal_handlers(health_srv)
+    try:
+        cli.run_app(WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            prewarm_fnc=prewarm,
+        ))
+    finally:
+        health_srv.shutdown()
+        health_srv.server_close()

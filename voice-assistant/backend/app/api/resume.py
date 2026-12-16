@@ -1,20 +1,23 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from typing import List, Dict, Any
+import io
 import os
-import shutil
+import tempfile
 from datetime import datetime
+from ..core.config import settings
+from ..core.rate_limiter import rate_limit
 from ..services.rag_service import rag_service
-from .deps import get_current_user
+from ..services.storage import get_storage
+from .deps import get_admin_user, get_current_user
+from ..models.admin import AdminUser
 from ..models.user import User
 
 router = APIRouter(prefix="/resume", tags=["resume"])
 
-# Create uploads directory
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+ALLOWED_RESUME_CONTENT_TYPES = {"application/pdf", "application/octet-stream"}
 
-@router.post("/upload")
+@router.post("/upload", dependencies=[Depends(rate_limit(5, 60, "resume_upload"))])
 async def upload_resume(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user)
@@ -23,38 +26,65 @@ async def upload_resume(
     Upload a resume PDF file and process it for JD matching
     """
     try:
-        # Validate file type
-        if not file.filename.lower().endswith('.pdf'):
+        # Validate file type and size
+        if not file.filename or not file.filename.lower().endswith('.pdf'):
             raise HTTPException(status_code=400, detail="Only PDF files are allowed")
+        if file.content_type and file.content_type.lower() not in ALLOWED_RESUME_CONTENT_TYPES:
+            raise HTTPException(status_code=400, detail="Invalid content type; expected PDF")
+
+        max_bytes = settings.max_resume_upload_mb * 1024 * 1024
+        content = await file.read()
+        if len(content) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        if len(content) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Resume exceeds maximum size of {settings.max_resume_upload_mb} MB"
+            )
+        if not content.startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail="Invalid PDF file signature")
         
-        # Create user-specific directory
-        user_upload_dir = os.path.join(UPLOAD_DIR, str(current_user.id))
-        os.makedirs(user_upload_dir, exist_ok=True)
-        
-        # Generate unique filename
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"resume_{timestamp}.pdf"
-        file_path = os.path.join(user_upload_dir, filename)
-        
-        # Save file
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        
-        # Process resume with RAG service
-        result = rag_service.process_resume(file_path, str(current_user.id))
-        
+        storage_key = f"resumes/{current_user.id}/{filename}"
+
+        # Upload to configured storage provider (local or S3/R2)
+        storage = get_storage()
+        stored_path = await storage.upload_file(
+            file_content=io.BytesIO(content),
+            file_path=storage_key,
+            metadata={"content_type": "application/pdf", "user_id": str(current_user.id)},
+        )
+
+        # Write to temporary file for PyPDFLoader processing and always clean up
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp.write(content)
+                tmp_path = tmp.name
+            result = rag_service.process_resume(tmp_path, str(current_user.id))
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
         if "Error" in result:
             raise HTTPException(status_code=500, detail=result)
-        
+
         return JSONResponse(
             status_code=200,
             content={
                 "message": "Resume uploaded and processed successfully",
                 "filename": filename,
-                "user_id": str(current_user.id)
-            }
+                "storage_path": stored_path,
+                "user_id": str(current_user.id),
+            },
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error uploading resume: {str(e)}")
 
@@ -110,7 +140,7 @@ async def get_jd_content(
 
 @router.post("/initialize-jds")
 async def initialize_job_descriptions(
-    current_user: User = Depends(get_current_user)
+    admin_user: AdminUser = Depends(get_admin_user)
 ):
     """
     Initialize job descriptions in the vector store (admin function)

@@ -1,5 +1,37 @@
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
+export function getApiBaseUrl(): string {
+  const envUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (envUrl) {
+    return envUrl.replace(/\/+$/, "");
+  }
+  if (process.env.NODE_ENV !== "production") {
+    return "http://localhost:8000/api/v1";
+  }
+  if (typeof window !== "undefined") {
+    throw new Error("NEXT_PUBLIC_API_URL is not configured.");
+  }
+  return "";
+}
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  return localStorage.getItem("auth_token") || localStorage.getItem("admin_token");
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export function getFaceDetectionWsUrl(clientId: string): string {
+  const baseUrl = getApiBaseUrl();
+  const wsProtocol = baseUrl.startsWith("https") ? "wss" : "ws";
+  const wsBase = baseUrl.replace(/^https?:\/\//, `${wsProtocol}://`);
+  const token = getAuthToken();
+  const query = token ? `?token=${encodeURIComponent(token)}` : "";
+  return `${wsBase}/face-detection/ws/${encodeURIComponent(clientId)}${query}`;
+}
 
 export interface User {
   id: number;
@@ -34,10 +66,8 @@ export interface ApiError {
 }
 
 class ApiClient {
-  private baseUrl: string;
-
-  constructor(baseUrl: string) {
-    this.baseUrl = baseUrl;
+  private get baseUrl(): string {
+    return getApiBaseUrl();
   }
 
   private async request<T>(
@@ -45,32 +75,28 @@ class ApiClient {
     options: RequestInit = {},
   ): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
-    const config: RequestInit = {
-      headers: {
-        "Content-Type": "application/json",
-        ...options.headers,
-      },
-      ...options,
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(options.headers as Record<string, string> | undefined),
     };
 
     // Add auth token if available (check if it's already in headers first)
-    if (typeof window !== "undefined" && !config.headers?.Authorization) {
+    if (typeof window !== "undefined" && !headers.Authorization) {
       // Check for admin token first (admin endpoints)
       const adminToken = localStorage.getItem("admin_token");
       const userToken = localStorage.getItem("auth_token");
       
       if (adminToken && endpoint.startsWith("/admin")) {
-        config.headers = {
-          ...config.headers,
-          Authorization: `Bearer ${adminToken}`,
-        };
+        headers.Authorization = `Bearer ${adminToken}`;
       } else if (userToken) {
-        config.headers = {
-          ...config.headers,
-          Authorization: `Bearer ${userToken}`,
-        };
+        headers.Authorization = `Bearer ${userToken}`;
       }
     }
+
+    const config: RequestInit = {
+      ...options,
+      headers,
+    };
 
     try {
       const response = await fetch(url, config);
@@ -544,4 +570,4 @@ class ApiClient {
   }
 }
 
-export const apiClient = new ApiClient(API_BASE_URL);
+export const apiClient = new ApiClient();

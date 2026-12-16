@@ -70,7 +70,8 @@ def upgrade() -> None:
     op.create_index(op.f('ix_jd_versions_jd_id'), 'jd_versions', ['jd_id'], unique=False)
     
     # Now add the foreign key constraint for current_version_id
-    op.create_foreign_key('fk_job_descriptions_current_version_id', 'job_descriptions', 'jd_versions', ['current_version_id'], ['id'])
+    with op.batch_alter_table('job_descriptions') as batch_op:
+        batch_op.create_foreign_key('fk_job_descriptions_current_version_id', 'jd_versions', ['current_version_id'], ['id'])
     op.create_table('admin_settings',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('jd_id', sa.Integer(), nullable=True),

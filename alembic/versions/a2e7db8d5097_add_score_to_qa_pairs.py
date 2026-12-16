@@ -24,6 +24,8 @@ def upgrade() -> None:
     from sqlalchemy import inspect
     conn = op.get_bind()
     inspector = inspect(conn)
+    if not inspector.has_table('qa_pairs'):
+        return
     columns = [col['name'] for col in inspector.get_columns('qa_pairs')]
     
     if 'score' not in columns:

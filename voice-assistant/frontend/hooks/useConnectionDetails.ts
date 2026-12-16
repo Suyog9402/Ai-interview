@@ -1,34 +1,50 @@
 import { useCallback, useEffect, useState } from "react";
 import { ConnectionDetails } from "@/app/api/connection-details/route";
+import { getAuthToken } from "@/lib/api";
 
 export default function useConnectionDetails() {
-  // Generate room connection details, including:
-  //   - A random Room name
-  //   - A random Participant name
-  //   - An Access Token to permit the participant to join the room
-  //   - The URL of the LiveKit server to connect to
-  //
-  // In real-world application, you would likely allow the user to specify their
-  // own participant name, and possibly to choose from existing rooms to join.
-
   const [connectionDetails, setConnectionDetails] =
     useState<ConnectionDetails | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const fetchConnectionDetails = useCallback(() => {
+  const fetchConnectionDetails = useCallback(async () => {
     setConnectionDetails(null);
+    setLoading(true);
+    setError(null);
+
+    const token = getAuthToken();
+    if (!token) {
+      setLoading(false);
+      setError("Please sign in to start your interview.");
+      return;
+    }
+
     const url = new URL(
       process.env.NEXT_PUBLIC_CONN_DETAILS_ENDPOINT ??
         "/api/connection-details",
       window.location.origin,
     );
-    fetch(url.toString())
-      .then((res) => res.json())
-      .then((data) => {
-        setConnectionDetails(data);
-      })
-      .catch((error) => {
-        console.error("Error fetching connection details:", error);
+
+    try {
+      const res = await fetch(url.toString(), {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
       });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `Connection failed (${res.status})`);
+      }
+      const data = (await res.json()) as ConnectionDetails;
+      setConnectionDetails(data);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Error fetching connection details";
+      console.error("Error fetching connection details:", message);
+      setError(message);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -37,6 +53,8 @@ export default function useConnectionDetails() {
 
   return {
     connectionDetails,
+    loading,
+    error,
     refreshConnectionDetails: fetchConnectionDetails,
   };
 }

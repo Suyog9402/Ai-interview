@@ -36,13 +36,14 @@ def get_vector_store(collection_name: str) -> VectorStoreInterface:
         # )
         raise RAGException("Weaviate not yet implemented")
     elif provider == "pgvector":
-        if not settings.pgvector_connection_string:
-            raise RAGException("pgvector connection string not configured")
-        # return PgVectorStore(
-        #     connection_string=settings.pgvector_connection_string,
-        #     collection_name=collection_name
-        # )
-        raise RAGException("pgvector not yet implemented")
+        conn_str = settings.effective_pgvector_url
+        if not conn_str:
+            raise RAGException("pgvector requires a PostgreSQL DATABASE_URL or PGVECTOR_CONNECTION_STRING")
+        from app.services.vector_stores.pgvector import PgVectorStore
+        return PgVectorStore(
+            connection_string=conn_str,
+            collection_name=collection_name
+        )
     else:
         raise RAGException(f"Unknown vector store provider: {provider}")
 

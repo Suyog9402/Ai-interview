@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Room, RoomEvent, RemoteParticipant, AudioTrack } from "livekit-client";
+import { Room, RoomEvent, type RemoteParticipant, type AudioTrack } from "livekit-client";
 import { safeDisconnect } from "@/lib/room-utils";
 
 interface VoiceAgentRoomProps {

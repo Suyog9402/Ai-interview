@@ -11,6 +11,7 @@ import {
 } from "@livekit/components-react";
 import { Track } from "livekit-client";
 import { toastAlert } from "@/components/alert-toast";
+import { getApiBaseUrl, getAuthHeaders } from "@/lib/api";
 
 import { ChatEntry } from "@/components/livekit/chat/chat-entry";
 import { ChatMessageView } from "@/components/livekit/chat/chat-message-view";
@@ -219,9 +220,12 @@ export const SessionView = ({
     // Optionally, get session_id from context or props if available
     const session_id = undefined; // TODO: set if you have a session/interview id
     try {
-      await fetch("/api/v1/qa/score", {
+      await fetch(`${getApiBaseUrl()}/qa/score`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
         credentials: "include",
         body: JSON.stringify({ question, answer, session_id }),
       });
@@ -589,28 +593,39 @@ export const SessionView = ({
         console.log(`  A: ${pair.answer.substring(0, 100)}${pair.answer.length > 100 ? "..." : ""}`);
       });
 
-      // Generate session ID
-      const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      // Use the LiveKit room name as the authoritative session ID
+      const sessionId =
+        room?.name ||
+        `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
-      // Send to backend for evaluation
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8002/api/v1"}/interview/evaluate`,
-        {
+      // Retry briefly on 404 while the LiveKit worker shutdown callback commits to Postgres
+      const evaluateUrl = `${getApiBaseUrl()}/interview/evaluate`;
+      const payload = JSON.stringify({
+        session_id: sessionId,
+        conversation: conversation,
+        questions: questions,
+        answers: answers,
+      });
+
+      let response: Response | null = null;
+      const maxAttempts = 4;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        response = await fetch(evaluateUrl, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            ...getAuthHeaders(),
           },
           credentials: "include",
-          body: JSON.stringify({
-            session_id: sessionId,
-            conversation: conversation,
-            questions: questions,
-            answers: answers,
-          }),
-        },
-      );
+          body: payload,
+        });
+        if (response.status !== 404 || attempt === maxAttempts) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
 
-      if (response.ok) {
+      if (response && response.ok) {
         const result = await response.json();
 
         // Enhance result with face and voice analysis data
@@ -643,8 +658,8 @@ export const SessionView = ({
         // Return the session ID for navigation
         return sessionId;
       } else {
-        console.error("❌ Failed to evaluate interview:", response.statusText);
-        const errorText = await response.text();
+        console.error("❌ Failed to evaluate interview:", response?.statusText);
+        const errorText = response ? await response.text() : "No response";
         console.error("Error details:", errorText);
         return null;
       }

@@ -20,26 +20,30 @@ langchain>=0.3.25,<0.4
 langchain-core>=0.3.64,<1.0
 langchain-community==0.3.24
 langchain-openai==0.3.20
+langchain-groq>=0.2.0
+langchain-google-genai>=2.0.0
+groq>=0.15.0
 langgraph
 langchain-chroma
 langchain-text-splitters
 
 # Vector Store
 chromadb>=0.5.0
+langchain-postgres>=0.0.12
+pgvector>=0.3.0
+psycopg[binary]>=3.2.0
 
 # OpenAI - 1.x for langchain-openai; livekit 1.2.x works with 1.x
 openai>=1.68.2,<2.0.0
 
-# Computer Vision & Image Processing
-mediapipe>=0.10.0
-opencv-python>=4.10.0
+# Numerical utilities
 numpy>=1.26.0
-scipy>=1.13.0
 
 # Utilities
 python-dotenv>=1.0.1
 httpx>=0.28.0
 pypdf>=5.0.0
+boto3>=1.35.0
 
 # LiveKit agent - 1.2.x works with openai 1.x (1.4.x requires openai>=2, conflicts with langchain-openai)
 livekit-agents>=1.2.0,<1.4

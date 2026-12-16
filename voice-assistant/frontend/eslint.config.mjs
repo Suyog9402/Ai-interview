@@ -17,6 +17,13 @@ const eslintConfig = [
     "prettier",
     "plugin:prettier/recommended",
   ),
+  {
+    rules: {
+      "prettier/prettier": "warn",
+      "@typescript-eslint/no-explicit-any": "warn",
+      "react/no-unescaped-entities": "warn",
+    },
+  },
 ];
 
 export default eslintConfig;

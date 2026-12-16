@@ -7,10 +7,11 @@ from app.schemas.user import UserCreate, UserResponse, Token, UserLogin
 from app.services.user_service import UserService
 from app.core.security import create_access_token, get_password_hash
 from app.core.config import settings
+from app.core.rate_limiter import rate_limit
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
-@router.post("/signup", response_model=UserResponse)
+@router.post("/signup", response_model=UserResponse, dependencies=[Depends(rate_limit(10, 60, "auth"))])
 def signup(user: UserCreate, db: Session = Depends(get_db)):
     """
     Create a new user account
@@ -33,7 +34,7 @@ def signup(user: UserCreate, db: Session = Depends(get_db)):
             detail=str(e)
         )
 
-@router.post("/login", response_model=Token)
+@router.post("/login", response_model=Token, dependencies=[Depends(rate_limit(10, 60, "auth"))])
 def login(user_credentials: UserLogin, db: Session = Depends(get_db)):
     """
     Authenticate user and return access token
@@ -59,7 +60,7 @@ def login(user_credentials: UserLogin, db: Session = Depends(get_db)):
     
     return {"access_token": access_token, "token_type": "bearer"}
 
-@router.post("/login-form", response_model=Token)
+@router.post("/login-form", response_model=Token, dependencies=[Depends(rate_limit(10, 60, "auth"))])
 def login_form(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     """
     Login using OAuth2 form (for compatibility with OAuth2 clients)

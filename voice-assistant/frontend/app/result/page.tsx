@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
+import { getApiBaseUrl, getAuthHeaders } from "@/lib/api";
 
 interface FaceAnalysisData {
   emotion?: string;
@@ -131,11 +132,15 @@ export default function ResultPage() {
   const fetchInterviewResult = useCallback(async () => {
     setLoading(true);
     try {
+      const apiBase = getApiBaseUrl();
       const url = sessionId
-        ? `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8002/api/v1"}/interview/${sessionId}`
-        : `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8002/api/v1"}/interview/history/latest`;
+        ? `${apiBase}/interview/${sessionId}`
+        : `${apiBase}/interview/history/latest`;
 
-      const res = await fetch(url, { credentials: "include" });
+      const res = await fetch(url, {
+        headers: { ...getAuthHeaders() },
+        credentials: "include",
+      });
       if (res.ok) {
         const data = await res.json();
         const normalized: InterviewResult = Array.isArray(data)

@@ -1,3 +1,4 @@
+
 # Technical Architecture Specification
 
 ## 1. System Overview

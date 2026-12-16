@@ -1,16 +1,14 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import {
   AccessToken,
   type AccessTokenOptions,
   type VideoGrant,
 } from "livekit-server-sdk";
 
-// NOTE: you are expected to define the following environment variables in `.env.local`:
 const API_KEY = process.env.LIVEKIT_API_KEY;
 const API_SECRET = process.env.LIVEKIT_API_SECRET;
 const LIVEKIT_URL = process.env.LIVEKIT_URL;
 
-// don't cache the results
 export const revalidate = 0;
 
 export type ConnectionDetails = {
@@ -20,53 +18,86 @@ export type ConnectionDetails = {
   participantToken: string;
 };
 
-export async function GET() {
-  try {
-    console.log("Environment variables check:");
-    console.log("LIVEKIT_URL:", LIVEKIT_URL ? "SET" : "NOT SET");
-    console.log("API_KEY:", API_KEY ? "SET" : "NOT SET");
-    console.log("API_SECRET:", API_SECRET ? "SET" : "NOT SET");
+interface AuthenticatedUser {
+  id: number;
+  email: string;
+  username?: string;
+  full_name?: string;
+}
 
-    if (LIVEKIT_URL === undefined) {
+async function verifyBearerUser(authHeader: string | null): Promise<AuthenticatedUser | null> {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return null;
+  }
+  const apiBase =
+    process.env.NEXT_PUBLIC_API_URL?.trim().replace(/\/+$/, "") ||
+    (process.env.NODE_ENV !== "production" ? "http://localhost:8000/api/v1" : "");
+  if (!apiBase) {
+    throw new Error("NEXT_PUBLIC_API_URL is not configured");
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(`${apiBase}/users/me`, {
+      headers: { Authorization: authHeader },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return null;
+    }
+    return (await res.json()) as AuthenticatedUser;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    if (!LIVEKIT_URL) {
       throw new Error("LIVEKIT_URL is not defined");
     }
-    if (API_KEY === undefined) {
+    if (!API_KEY) {
       throw new Error("LIVEKIT_API_KEY is not defined");
     }
-    if (API_SECRET === undefined) {
+    if (!API_SECRET) {
       throw new Error("LIVEKIT_API_SECRET is not defined");
     }
 
-    // Generate participant token
-    const participantName = "user";
-    const participantIdentity = `voice_assistant_user_${Math.floor(Math.random() * 10_000)}`;
-    const roomName = `voice_assistant_room_${Math.floor(Math.random() * 10_000)}`;
+    const user = await verifyBearerUser(req.headers.get("authorization"));
+    if (!user) {
+      return NextResponse.json(
+        { error: "Authentication required" },
+        { status: 401 },
+      );
+    }
 
-    console.log("Generated room details:");
-    console.log("Room name:", roomName);
-    console.log("Participant identity:", participantIdentity);
+    const participantName = user.full_name || user.username || "candidate";
+    const participantIdentity = `user_${user.id}`;
+    const roomName = `interview_${user.id}_${Date.now()}`;
 
     const participantToken = await createParticipantToken(
-      { identity: participantIdentity, name: participantName },
+      {
+        identity: participantIdentity,
+        name: participantName,
+        metadata: JSON.stringify({ user_id: user.id }),
+      },
       roomName,
     );
 
-    // Return connection details
     const data: ConnectionDetails = {
       serverUrl: LIVEKIT_URL,
       roomName,
-      participantToken: participantToken,
+      participantToken,
       participantName,
     };
-    const headers = new Headers({
-      "Cache-Control": "no-store",
+    return NextResponse.json(data, {
+      headers: { "Cache-Control": "no-store" },
     });
-    return NextResponse.json(data, { headers });
   } catch (error) {
-    if (error instanceof Error) {
-      console.error(error);
-      return new NextResponse(error.message, { status: 500 });
-    }
+    const message = error instanceof Error ? error.message : "Internal server error";
+    console.error("connection-details error:", message);
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
 

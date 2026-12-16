@@ -17,19 +17,20 @@ export default function useChatAndTranscription() {
     const localIdentity = localParticipant?.identity;
     
     const merged: Array<ReceivedChatMessage> = [
-      ...transcriptions.map((transcription) => {
-        // Determine if this transcription is from the local user
-        const isLocal = transcription.participant?.identity === localIdentity;
-        
+      ...transcriptions.map((transcription): ReceivedChatMessage => {
+        const senderIdentity = transcription.participantInfo.identity;
+        const isLocal = senderIdentity === localIdentity;
+        const sender = isLocal
+          ? localParticipant
+          : Array.from(room?.remoteParticipants.values() ?? []).find(
+              (p) => p.identity === senderIdentity,
+            );
+
         return {
           id: transcription.streamInfo.id,
           timestamp: transcription.streamInfo.timestamp,
           message: transcription.text,
-          from: {
-            isLocal: isLocal,
-            identity: transcription.participant?.identity,
-            name: transcription.participant?.name,
-          },
+          from: sender,
         };
       }),
       ...chat.chatMessages,

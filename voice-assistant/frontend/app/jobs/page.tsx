@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { getApiBaseUrl, getAuthHeaders } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Building, ArrowLeft, FileText } from "@phosphor-icons/react";
 import { useUser } from "@/lib/user-context";
@@ -118,10 +119,11 @@ export default function JobsPage() {
               try {
                 // Automatically set the JD file for the LiveKit worker
                 if (job.jdSource) {
-                  const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001/api/v1"}/interview/select-jd`, {
+                  const response = await fetch(`${getApiBaseUrl()}/interview/select-jd`, {
                     method: 'POST',
                     headers: {
                       'Content-Type': 'application/json',
+                      ...getAuthHeaders(),
                     },
                     body: JSON.stringify({
                       jd_filename: job.jdSource

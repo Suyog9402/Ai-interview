@@ -7,22 +7,27 @@ from alembic import context
 import sys
 import os
 
-# Add the backend directory to Python path
+# Add the backend directory to Python path and load backend .env if present
 backend_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'voice-assistant', 'backend'))
 sys.path.insert(0, backend_path)
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(backend_path, '.env'))
+except Exception:
+    pass
 
 # Import Base and all models so Alembic can detect them
-from app.db.database import Base
+from app.db.database import Base, _normalize_database_url
 from app.models import *  # Import all models
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-# Use database URL from environment variable if available
+# Always prefer DATABASE_URL env var or backend Settings over alembic.ini placeholder
 from app.core.config import settings
-if config.get_main_option("sqlalchemy.url") is None:
-    config.set_main_option("sqlalchemy.url", settings.database_url)
+db_url = _normalize_database_url(os.getenv("DATABASE_URL") or settings.database_url)
+config.set_main_option("sqlalchemy.url", db_url)
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -72,8 +77,7 @@ def run_migrations_online() -> None:
     """
     # Use settings from config if available, otherwise from .env
     configuration = config.get_section(config.config_ini_section, {})
-    if "sqlalchemy.url" not in configuration:
-        configuration["sqlalchemy.url"] = settings.database_url
+    configuration["sqlalchemy.url"] = db_url
     
     connectable = engine_from_config(
         configuration,

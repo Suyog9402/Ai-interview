@@ -3,6 +3,7 @@ import json
 import re
 import logging
 from typing import List, Dict, Any
+from app.core.config import settings
 from app.core.llm_provider import get_chat_llm, get_embeddings
 try:
     from langchain_community.vectorstores import Chroma
@@ -85,11 +86,15 @@ def _map_jd_name_to_question_file(jd_name: str) -> str:
 
 class RAGService:
     def __init__(self):
-        # Set up persistent directory
+        # Set up persistent directory and collection names from settings
         curr_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        self.persistent_dir = os.path.join(curr_dir, "db", "vector_store")
-        self.jd_collection_name = "job_descriptions"
-        self.resume_collection_name = "resumes"
+        configured_path = settings.vector_store_path or "./db/vector_store"
+        if os.path.isabs(configured_path):
+            self.persistent_dir = configured_path
+        else:
+            self.persistent_dir = os.path.abspath(os.path.join(curr_dir, configured_path))
+        self.jd_collection_name = settings.vector_store_collection_jds
+        self.resume_collection_name = settings.vector_store_collection_resumes
         
         # Ensure directory exists
         os.makedirs(self.persistent_dir, exist_ok=True)
@@ -115,15 +120,32 @@ class RAGService:
             self.matching_prompt = None
             return
         
-        # Initialize vector stores
+        # Initialize vector stores (pgvector on Neon/Postgres, or Chroma locally)
+        self.vector_store_provider = settings.vector_store_provider.strip().lower()
         try:
-            if Chroma and self.embeddings:
+            if self.vector_store_provider == "pgvector" and self.embeddings:
+                conn_str = settings.effective_pgvector_url
+                if not conn_str:
+                    raise ValueError("VECTOR_STORE_PROVIDER=pgvector requires a PostgreSQL URL")
+                from langchain_postgres import PGVector
+                self.jd_vector_store = PGVector(
+                    embeddings=self.embeddings,
+                    collection_name=self.jd_collection_name,
+                    connection=conn_str,
+                    use_jsonb=True,
+                )
+                self.resume_vector_store = PGVector(
+                    embeddings=self.embeddings,
+                    collection_name=self.resume_collection_name,
+                    connection=conn_str,
+                    use_jsonb=True,
+                )
+            elif Chroma and self.embeddings:
                 self.jd_vector_store = Chroma(
                     embedding_function=self.embeddings,
                     persist_directory=self.persistent_dir,
                     collection_name=self.jd_collection_name
                 )
-                
                 self.resume_vector_store = Chroma(
                     embedding_function=self.embeddings,
                     persist_directory=self.persistent_dir,
@@ -199,15 +221,7 @@ class RAGService:
             return
         
         # Clear existing JD documents
-        try:
-            self.jd_vector_store._collection.delete(where={"type": "job_description"})
-        except Exception as e:
-            print(f"Warning: Could not clear existing JDs: {e}")
-            # Fallback: try to delete all documents
-            try:
-                self.jd_vector_store._collection.delete(where={"source": {"$exists": True}})
-            except Exception as e2:
-                print(f"Warning: Could not clear any documents: {e2}")
+        self._clear_by_metadata(self.jd_vector_store, {"type": "job_description"})
         
         jd_documents = []
         
@@ -259,10 +273,7 @@ class RAGService:
                 })
             
             # Clear existing resume for this user
-            try:
-                self.resume_vector_store._collection.delete(where={"user_id": user_id})
-            except Exception as e:
-                print(f"Warning: Could not clear existing resume for user {user_id}: {e}")
+            self._clear_by_metadata(self.resume_vector_store, {"user_id": user_id})
             
             # Add to vector store
             self.resume_vector_store.add_documents(splits)
@@ -273,28 +284,47 @@ class RAGService:
             print(f"Error processing resume: {e}")
             return f"Error processing resume: {str(e)}"
     
+    def _clear_by_metadata(self, store: Any, where: Dict[str, Any]) -> None:
+        """Delete matching documents from either Chroma or PGVector."""
+        if not store:
+            return
+        try:
+            if hasattr(store, "_collection"):
+                store._collection.delete(where=where)
+            elif hasattr(store, "similarity_search"):
+                existing = store.similarity_search(" ", k=1000, filter=where)
+                ids = [getattr(d, "id", None) for d in existing if getattr(d, "id", None)]
+                if ids:
+                    store.delete(ids=ids)
+        except Exception as e:
+            logger.warning(f"Could not clear vector store documents ({where}): {e}")
+
     def get_resume_content(self, user_id: str) -> str:
-        """Retrieve resume content for a user by user_id (metadata filter).
-        Uses Chroma's where clause so we always get this user's resume regardless
-        of other documents in the collection (fixes production bug where semantic
-        search top-k didn't include the user's docs)."""
-        if not self.openai_configured:
+        """Retrieve resume content for a user by user_id (metadata filter)."""
+        if not self.openai_configured or not self.resume_vector_store:
             return ""
 
         try:
-            results = self.resume_vector_store._collection.get(
-                where={"user_id": user_id},
-                include=["documents"],
-            )
-            if not results or not results.get("documents"):
-                return ""
+            if hasattr(self.resume_vector_store, "_collection"):
+                results = self.resume_vector_store._collection.get(
+                    where={"user_id": user_id},
+                    include=["documents"],
+                )
+                if not results or not results.get("documents"):
+                    return ""
+                docs = results["documents"]
+                if docs and isinstance(docs[0], list):
+                    docs = [d for sublist in docs for d in sublist]
+                return "\n\n".join(docs) if docs else ""
 
-            docs = results["documents"]
-            # Chroma may return list of str (one per id) or list of list; flatten if needed
-            if docs and isinstance(docs[0], list):
-                docs = [d for sublist in docs for d in sublist]
-            content = "\n\n".join(docs)
-            return content if content else ""
+            matched_docs = self.resume_vector_store.similarity_search(
+                "resume",
+                k=50,
+                filter={"user_id": user_id},
+            )
+            if not matched_docs:
+                return ""
+            return "\n\n".join(d.page_content for d in matched_docs if d.page_content)
 
         except Exception as e:
             print(f"Error retrieving resume: {e}")

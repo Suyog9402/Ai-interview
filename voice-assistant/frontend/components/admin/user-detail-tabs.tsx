@@ -48,6 +48,12 @@ interface UserDetails {
       strengths?: string[];
       weaknesses?: string[];
     }>;
+    questions?: Array<{
+      question: string;
+      answer: string;
+      score: number;
+      feedback: string;
+    }>;
   }>;
   progression?: Array<{
     date: string;

@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 
@@ -9,9 +9,9 @@ class ConversationMessage(BaseModel):
 
 class InterviewSessionCreate(BaseModel):
     session_id: str
-    conversation: List[ConversationMessage]
-    questions: List[str]
-    answers: List[str]
+    conversation: List[ConversationMessage] = Field(default_factory=list)
+    questions: List[str] = Field(default_factory=list)
+    answers: List[str] = Field(default_factory=list)
 
 class InterviewResultResponse(BaseModel):
     session_id: str

@@ -3,12 +3,13 @@ from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.schemas.rag import RAGQuery, RAGResponse, RAGResult
 from app.api.deps import get_current_active_user
+from app.core.rate_limiter import rate_limit
 from app.services.rag import get_rag_service
 
 router = APIRouter(prefix="/rag", tags=["rag"])
 
 
-@router.post("/ask", response_model=RAGResponse)
+@router.post("/ask", response_model=RAGResponse, dependencies=[Depends(rate_limit(10, 60, "rag_ask"))])
 async def rag_query(
     query: RAGQuery,
     db: Session = Depends(get_db),

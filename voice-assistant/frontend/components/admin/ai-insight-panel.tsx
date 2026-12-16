@@ -28,8 +28,8 @@ export function AIInsightPanel({ userDetails }: AIInsightPanelProps) {
     if (interviews.length < 2) return null;
     const recentScores = interviews.slice(0, 3).map((i: any) => i.percentage || 0);
     const olderScores = interviews.slice(-3).map((i: any) => i.percentage || 0);
-    const recentAvg = recentScores.reduce((a, b) => a + b, 0) / recentScores.length;
-    const olderAvg = olderScores.reduce((a, b) => a + b, 0) / olderScores.length;
+    const recentAvg = recentScores.reduce((a: number, b: number) => a + b, 0) / recentScores.length;
+    const olderAvg = olderScores.reduce((a: number, b: number) => a + b, 0) / olderScores.length;
     const improvement = recentAvg - olderAvg;
 
     // Find consistent drop point
