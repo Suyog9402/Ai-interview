@@ -16,7 +16,7 @@ export function ChatInput({
   const inputRef = useRef<HTMLInputElement>(null);
   const [message, setMessage] = useState<string>("");
 
-  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     props.onSubmit?.(e);
     onSend?.(message);
